@@ -4,8 +4,12 @@ Run this script whenever you paste PDFs into uploads folder
 """
 
 import os
+
 import pyodbc
+from rich.markup import escape
+
 from config.config import DB_CONN_STR
+from config.ui import console, notice
 
 UPLOADS_FOLDER = "uploads"
 
@@ -26,17 +30,18 @@ def insert_pending_policies():
     """Scan uploads folder and insert new PDFs into policy_master"""
 
     if not os.path.exists(UPLOADS_FOLDER):
-        print(f"❌ Folder not found: {UPLOADS_FOLDER}")
+        notice("✘", f"Folder not found: {UPLOADS_FOLDER}", "red")
         return
 
-    # Get all PDF files from uploads folder
-    pdf_files = [f for f in os.listdir(UPLOADS_FOLDER) if f.endswith(".pdf")]
+    pdf_files = sorted(f for f in os.listdir(UPLOADS_FOLDER) if f.endswith(".pdf"))
 
     if not pdf_files:
-        print("⚠️ No PDF files found in uploads folder")
+        notice("•", f"No PDFs in {UPLOADS_FOLDER}/", "yellow")
         return
 
-    print(f"📁 Found {len(pdf_files)} PDF files in uploads folder")
+    console.print(
+        f"[bold bright_cyan]Auto-insert[/]  [dim]{UPLOADS_FOLDER}/ · {len(pdf_files)} PDF(s)[/]"
+    )
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -45,15 +50,14 @@ def insert_pending_policies():
     skipped_count = 0
 
     for file_name in pdf_files:
-        # Check if already exists
+        name = escape(file_name)
+
         if file_already_exists(cursor, file_name):
-            print(f"⏭️  Skipped (already exists): {file_name}")
+            console.print(f"  [yellow]↷ SKIPPED [/] [bold #7dd3fc]{name}[/] [dim]already in DB[/]")
             skipped_count += 1
             continue
 
-        # Insert as PENDING
         try:
-            prefix_file_name = "OCR_" + file_name
             cursor.execute(
                 """
                 INSERT INTO policy_master (FileNames, file_name, Status, policy_no)
@@ -62,23 +66,19 @@ def insert_pending_policies():
                 (file_name, file_name),
             )
             conn.commit()
-            print(f"✅ Inserted: {file_name}")
+            console.print(f"  [green]✔ INSERTED[/] [bold #7dd3fc]{name}[/]")
             inserted_count += 1
         except Exception as e:
-            print(f"❌ Error inserting {file_name}: {e}")
             conn.rollback()
+            console.print(f"  [red]✘ FAILED  [/] [bold #7dd3fc]{name}[/] [red]{escape(str(e)[:120])}[/]")
 
     cursor.close()
     conn.close()
 
-    print(f"\n{'='*50}")
-    print(f"Summary:")
-    print(f"  ✅ Inserted: {inserted_count}")
-    print(f"  ⏭️  Skipped (already exist): {skipped_count}")
-    print(f"{'='*50}")
+    console.print(
+        f"[green]✔ {inserted_count} inserted[/] · [yellow]↷ {skipped_count} skipped[/]"
+    )
 
 
 if __name__ == "__main__":
-    print("🚀 Auto-inserting pending policies from uploads folder...")
     insert_pending_policies()
-    print("✨ Done!")

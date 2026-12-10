@@ -10,3 +10,4 @@ PyJWT
 tenacity
 tqdm
 httpx
+rich

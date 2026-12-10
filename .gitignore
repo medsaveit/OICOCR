@@ -28,3 +28,15 @@ db.sqlite3
 # --- OS Specific Files ---
 Thumbs.db
 .DS_Store
+
+# --- OCR pipeline data folders (PDFs and logs, never commit) ---
+uploads/
+Processed/
+processed/
+failed/
+processing/
+downloads/
+logs/
+*.csv
+publish/
+.vs/

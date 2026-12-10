@@ -4,12 +4,16 @@ import time
 from google import genai
 from google.genai import types
 from config.config import GEMINI_API_KEY, MODEL_NAME, RATE_LIMIT_DELAY
+from config.logger import get_logger
+from config.ui import step
 
+log = get_logger("gemini_client")
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 
 # ---------------- OUTPUT SCHEMA ----------------
 OCR_OUTPUT_SCHEMA = {
+    "document_type": "",
     "policy_no": "",
     "prev_policy_no": "",
     "insured_code": "",
@@ -75,17 +79,20 @@ OCR_OUTPUT_SCHEMA = {
 }
 
 
-def extract_medical_bill(pdf_path):
+def extract_medical_bill(pdf_path, usage_out=None):
+    """Extract policy data. If usage_out is a dict, it gets input/output token counts."""
     # -------- Upload PDF --------
-    print(f"📤 Uploading PDF: {pdf_path}")
+    step("Uploading")
+    log.debug(f"Uploading PDF: {pdf_path}")
     with open(pdf_path, "rb") as f:
         uploaded_file = client.files.upload(
             file=f, config=types.UploadFileConfig(mime_type="application/pdf")
         )
-    print(f"✅ Uploaded: {uploaded_file.name}")
+    log.debug(f"Uploaded: {uploaded_file.name}")
 
     # -------- Rate limit delay --------
-    print(f"⏳ Waiting {RATE_LIMIT_DELAY}s (rate limit)...")
+    step("Waiting")
+    log.debug(f"Waiting {RATE_LIMIT_DELAY}s (rate limit)")
     time.sleep(RATE_LIMIT_DELAY)
 
     # -------- Strict Prompt --------
@@ -95,6 +102,13 @@ You are an expert insurance OCR extraction system.
 TASK: Extract all insurance policy details from the attached document.
 
 RULES:
+0. DOCUMENT TYPE: First decide what the document is.
+   - If it is an insurance POLICY SCHEDULE (policy document with policy period
+     and a table of persons covered), set document_type = "POLICY_SCHEDULE".
+   - If it is anything else (premium certificate, tax/80D certificate, receipt,
+     claim form, letter, invoice, etc.), set document_type = "NOT_POLICY" and
+     leave ALL other fields empty ("" / 0 / []). Do not fill any other field
+     from such a document.
 1. Return ONLY valid JSON — no markdown, no explanation, no extra/missing keys.
 2. Missing values: "" for strings, 0 for numbers, [] for lists.
 3. Dates: YYYY-MM-DD. Numbers must be JSON numbers, not strings.
@@ -181,7 +195,8 @@ Return ONLY JSON.
 """
 
     # -------- Gemini Call --------
-    print(f"🔄 Calling Gemini API ({MODEL_NAME})...")
+    step("Extracting")
+    log.debug(f"Calling Gemini API ({MODEL_NAME})")
     try:
         response = client.models.generate_content(
             model=MODEL_NAME,
@@ -190,11 +205,20 @@ Return ONLY JSON.
                 response_mime_type="application/json", temperature=0
             ),
         )
-    except Exception as e:
-        print(f"❌ Gemini API Error: {e}")
+    except Exception:
+        log.debug("Gemini API call failed", exc_info=True)
         raise
 
-    print("✅ Gemini responded")
+    meta = getattr(response, "usage_metadata", None)
+    if usage_out is not None and meta is not None:
+        # Thinking tokens are billed at the output rate
+        usage_out["input"] = meta.prompt_token_count or 0
+        usage_out["output"] = (meta.candidates_token_count or 0) + (
+            meta.thoughts_token_count or 0
+        )
+
+    step("Parsing")
+    log.debug("Gemini responded")
 
     # -------- Parse & Return --------
     raw = response.text.strip()
@@ -211,18 +235,16 @@ Return ONLY JSON.
     try:
         return json.loads(raw)
     except json.JSONDecodeError as e:
-        print(f"⚠️ Direct JSON parse failed: {e}")
+        log.debug(f"Direct JSON parse failed: {e}")
 
     # Fallback: json_repair
     try:
         import json_repair
 
-        print("🔹 Attempting JSON repair...")
         repaired = json_repair.repair_json(raw)
         result = json.loads(repaired)
-        print("✅ JSON repaired successfully")
+        log.info("Gemini JSON was malformed; repaired successfully")
         return result
     except Exception as e:
-        print(f"❌ JSON repair also failed: {e}")
-        print(f"📄 Raw Response:\n{raw[:500]}")
+        log.debug(f"JSON repair failed: {e} | raw: {raw[:500]}")
         raise ValueError("Failed to parse JSON response from Gemini")

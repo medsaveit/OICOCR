@@ -38,6 +38,12 @@ FAILED_DIR = os.getenv("FAILED_DIR")
 CHECK_INTERVAL = 2
 RATE_LIMIT_DELAY = 10
 
+# ================= GEMINI PRICING (cost tracking) =================
+# USD per 1M tokens. Verify on https://ai.google.dev/gemini-api/docs/pricing
+GEMINI_INPUT_USD_PER_M = float(os.getenv("GEMINI_INPUT_USD_PER_M", "0.30"))
+GEMINI_OUTPUT_USD_PER_M = float(os.getenv("GEMINI_OUTPUT_USD_PER_M", "2.50"))
+USD_TO_INR = float(os.getenv("USD_TO_INR", "90"))
+
 # ================= DATABASE =================
 DB_CONN_STR = (
     f"DRIVER={{ODBC Driver 17 for SQL Server}};"

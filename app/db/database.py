@@ -2,6 +2,9 @@ import json
 import pyodbc
 import re
 from config.config import DB_CONN_STR
+from config.logger import get_logger
+
+log = get_logger("database")
 
 DB_CONN_STR_WITH_TIMEOUT = DB_CONN_STR
 
@@ -288,9 +291,9 @@ def save_to_database(policy_id, data):
                 )
 
             conn.commit()
-            print(f"✅ Policy {policy_id} (Policy No: {policy_no}) saved successfully")
+            log.info(f"Saved policy_id={policy_id} (policy_no={policy_no})")
 
         except Exception as e:
             conn.rollback()
-            print(f"❌ Error saving policy {policy_id} (Policy No: {policy_no}): {e}")
+            log.error(f"Save failed for policy_id={policy_id} (policy_no={policy_no}): {e}")
             raise

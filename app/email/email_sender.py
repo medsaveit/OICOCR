@@ -2,6 +2,9 @@ import traceback
 from app.email.graph_client import graph_post
 from app.auth.auth import get_access_token
 from config.config import GRAPH_BASE_URL, MAILBOX_EMAIL, FAILURE_NOTIFY_EMAIL
+from config.logger import get_logger
+
+log = get_logger("email_sender")
 
 
 def send_consolidated_failure_notification(failed_files: list):
@@ -105,10 +108,13 @@ def send_consolidated_failure_notification(failed_files: list):
         }
 
         graph_post(send_url, headers, payload)
-        print(
-            f"📧 Consolidated failure notification sent → {count} files → {FAILURE_NOTIFY_EMAIL}"
-        )
+        log.info(f"Failure notification sent: {count} file(s) to {FAILURE_NOTIFY_EMAIL}")
 
-    except Exception:
-        print(f"⚠️ Failed to send consolidated notification:")
-        print(traceback.format_exc())
+    except Exception as e:
+        msg = str(e)
+        if "AADSTS7000222" in msg:
+            msg = "Azure CLIENT_SECRET has expired. Create a new secret and update config/.env"
+        else:
+            msg = msg[:160]
+        log.error(f"Failure notification not sent: {msg}")
+        log.debug(traceback.format_exc())

@@ -6,8 +6,26 @@ import threading
 
 from google.genai.errors import ServerError
 
-from config.config import UPLOAD_DIR, PROCESSED_DIR, FAILED_DIR, CHECK_INTERVAL
+from config.config import (
+    UPLOAD_DIR,
+    PROCESSED_DIR,
+    FAILED_DIR,
+    CHECK_INTERVAL,
+    MODEL_NAME,
+    RATE_LIMIT_DELAY,
+)
 from config.logger import get_logger
+from config.ui import (
+    startup_panel,
+    count_rows,
+    start_batch,
+    stop_batch,
+    begin_file,
+    finish_file,
+    step,
+    totals_bar,
+    notice,
+)
 
 from app.db.database import (
     get_pending_bills,
@@ -20,6 +38,8 @@ from app.db.database import (
 )
 
 from app.ocr.gemini_client import extract_medical_bill
+from app.ocr.validation import validate_policy_data
+from app.ocr.cost import cost_inr, append_cost_log
 from app.email.email_sender import send_consolidated_failure_notification
 
 log = get_logger("ocr_worker")
@@ -43,20 +63,70 @@ def safe_move(src, dest_dir, filename):
 
 
 def process_single_bill(policy_id, file_name, pdf_path, result_holder):
+    usage = {}
     try:
         log.info(f"Thread started for: {file_name}")
-        data = extract_medical_bill(pdf_path)
+        data = extract_medical_bill(pdf_path, usage)
         log.info(f"OCR extraction completed: {file_name}")
         result_holder["data"] = data
         log.info(f"Result stored successfully: {file_name}")
-    except Exception as e:
-        log.error(f"Thread error for {file_name}: {e}")
+    except Exception:
+        log.info(f"OCR error detail for {file_name}:\n{traceback.format_exc()}")
         result_holder["error"] = traceback.format_exc()
+    finally:
+        result_holder["usage"] = usage
+
+
+def select_actionable_bills(rows, handled_ids, missing_reported):
+    """
+    Keep only rows that still need work in this run.
+    - handled_ids: already finished (completed/failed/duplicate) in this process
+    - missing_reported: file was missing and already reported; stay silent
+      until the file actually shows up in uploads
+    - rows whose DB status is already COMPLETED or FAILED are skipped
+    """
+    candidates = []
+    for policy_id, file_name in rows:
+        if policy_id in handled_ids:
+            continue
+        if policy_id in missing_reported and not os.path.exists(
+            os.path.join(UPLOAD_DIR, file_name)
+        ):
+            continue
+        candidates.append((policy_id, file_name))
+
+    if not candidates:
+        return []
+
+    statuses = get_policy_statuses([policy_id for policy_id, _ in candidates])
+    actionable = []
+    for policy_id, file_name in candidates:
+        if statuses.get(policy_id) in ("COMPLETED", "FAILED"):
+            handled_ids.add(policy_id)
+            continue
+        actionable.append((policy_id, file_name))
+    return actionable
+
+
+def _short_error(err):
+    """Last non-empty line of a traceback, e.g. 'ValueError: ...'."""
+    lines = [line for line in str(err or "").strip().splitlines() if line.strip()]
+    return lines[-1] if lines else "Unknown error"
 
 
 def start_ocr_worker(run_once=False):
     log.info("OCR Worker started (timeout mode)...")
+    startup_panel(
+        "single run" if run_once else "continuous",
+        MODEL_NAME,
+        OCR_TIMEOUT_SECONDS,
+        RATE_LIMIT_DELAY,
+    )
+
     run_policy_ids = set()
+    handled_ids = set()
+    missing_reported = set()
+    run_results = []
     run_total_count = 0
     run_completed_count = 0
     run_failed_count = 0
@@ -64,7 +134,9 @@ def start_ocr_worker(run_once=False):
 
     while True:
         try:
-            bills = get_pending_bills()
+            bills = select_actionable_bills(
+                get_pending_bills(), handled_ids, missing_reported
+            )
 
             if not bills:
                 if run_once:
@@ -93,6 +165,8 @@ def start_ocr_worker(run_once=False):
                         status_counts["PENDING"],
                     )
                     log.info("OCR batch completed. Worker stopped.")
+                    if not run_results:
+                        notice("•", "No pending PDFs. Nothing to process.", "yellow")
                     return
                 time.sleep(CHECK_INTERVAL)
                 continue
@@ -102,12 +176,48 @@ def start_ocr_worker(run_once=False):
             failed_count = 0
             skipped_count = 0
             failed_files = []
+            batch_results = []
+            usage_now = {}  # token usage of the file currently being processed
 
             run_total_count += total_count
 
             log.info(f"OCR batch started: {total_count} pending policy(s)")
+            start_batch(len(bills))
+
+            def record(file_name, status, rows, started, reason=None):
+                """Store one file's outcome and print its status line."""
+                seconds = time.monotonic() - started
+                tokens_in = usage_now.get("input", 0)
+                tokens_out = usage_now.get("output", 0)
+                cost = None
+                if usage_now:  # Gemini was called for this file
+                    cost = cost_inr(tokens_in, tokens_out)
+                    append_cost_log(file_name, status, tokens_in, tokens_out, cost)
+                result = {
+                    "file_name": file_name,
+                    "status": status,
+                    "rows": rows,
+                    "seconds": seconds,
+                    "reason": reason,
+                    "cost": cost,
+                }
+                index = len(batch_results) + 1
+                batch_results.append(result)
+                run_results.append(result)
+                finish_file(
+                    index,
+                    status,
+                    rows,
+                    seconds,
+                    cost=cost,
+                    tokens=(tokens_in, tokens_out) if usage_now else None,
+                    reason=reason,
+                )
 
             for policy_id, file_name in bills:
+                started = time.monotonic()
+                begin_file(len(batch_results) + 1, file_name)
+                usage_now.clear()
                 run_policy_ids.add(policy_id)
                 pdf_path = os.path.join(UPLOAD_DIR, file_name)
                 log.info(f"Looking for PDF: {pdf_path}")
@@ -116,12 +226,14 @@ def start_ocr_worker(run_once=False):
                 # Skip if already completed
                 check = is_file_already_processed(file_name)
                 if check["exists"] and check["status"] == "COMPLETED":
-                    log.warning(
-                        f"Duplicate detected — already completed: {file_name} (Policy ID: {check['policy_id']})"
+                    log.info(
+                        f"Duplicate, already completed: {file_name} (policy_id={check['policy_id']})"
                     )
                     safe_move(pdf_path, PROCESSED_DIR, file_name)
+                    handled_ids.add(policy_id)
                     skipped_count += 1
                     run_skipped_count += 1
+                    record(file_name, "SKIPPED", 0, started, "Already completed (duplicate)")
                     log.info(
                         f"Progress: {completed_count + failed_count + skipped_count}/{total_count} "
                         f"| completed={completed_count}, failed={failed_count}, skipped={skipped_count}"
@@ -131,19 +243,23 @@ def start_ocr_worker(run_once=False):
                 # Failure point 1 — File missing
                 if not os.path.exists(pdf_path):
                     err = "File not found in uploads folder"
-                    log.error(f"File not found: {file_name}")
+                    log.info(f"File not found on disk: {file_name}")
+                    missing_reported.add(policy_id)
                     mark_failed(policy_id, err)
                     failed_files.append(
                         {"file_name": file_name, "policy_id": policy_id}
                     )
                     failed_count += 1
                     run_failed_count += 1
+                    record(file_name, "FAILED", 0, started, err)
                     log.info(
                         f"Progress: {completed_count + failed_count + skipped_count}/{total_count} "
                         f"| completed={completed_count}, failed={failed_count}, skipped={skipped_count}"
                     )
                     continue
 
+                missing_reported.discard(policy_id)
+                handled_ids.add(policy_id)
                 log.info(f"Processing: {file_name} (timeout: {OCR_TIMEOUT_SECONDS}s)")
 
                 result_holder = {"data": None, "error": None}
@@ -153,13 +269,15 @@ def start_ocr_worker(run_once=False):
                     args=(policy_id, file_name, pdf_path, result_holder),
                     daemon=True,
                 )
+                step("OCR")
                 thread.start()
                 thread.join(timeout=OCR_TIMEOUT_SECONDS)
+                usage_now.update(result_holder.get("usage") or {})
 
                 # Failure point 2 — Timeout
                 if thread.is_alive():
                     err = f"OCR timed out after {OCR_TIMEOUT_SECONDS} seconds"
-                    log.error(f"OCR timeout: {file_name} | Policy ID: {policy_id}")
+                    log.info(f"OCR timeout: {file_name} | policy_id={policy_id}")
                     mark_failed(policy_id, err)
                     safe_move(pdf_path, FAILED_DIR, file_name)
                     failed_files.append(
@@ -167,6 +285,7 @@ def start_ocr_worker(run_once=False):
                     )
                     failed_count += 1
                     run_failed_count += 1
+                    record(file_name, "FAILED", 0, started, err)
                     log.info(
                         f"Progress: {completed_count + failed_count + skipped_count}/{total_count} "
                         f"| completed={completed_count}, failed={failed_count}, skipped={skipped_count}"
@@ -176,7 +295,7 @@ def start_ocr_worker(run_once=False):
                 # Failure point 3 — OCR exception
                 if result_holder["error"]:
                     err = result_holder["error"]
-                    log.error(f"OCR failed for {file_name}:\n{err}")
+                    log.info(f"OCR failed for {file_name} (detail logged above)")
                     mark_failed(policy_id, err)
                     safe_move(pdf_path, FAILED_DIR, file_name)
                     failed_files.append(
@@ -184,6 +303,27 @@ def start_ocr_worker(run_once=False):
                     )
                     failed_count += 1
                     run_failed_count += 1
+                    record(file_name, "FAILED", 0, started, _short_error(err))
+                    log.info(
+                        f"Progress: {completed_count + failed_count + skipped_count}/{total_count} "
+                        f"| completed={completed_count}, failed={failed_count}, skipped={skipped_count}"
+                    )
+                    continue
+
+                # Validation gate — reject non-policy or incomplete OCR results
+                step("Validating")
+                is_valid, reason = validate_policy_data(result_holder["data"])
+                if not is_valid:
+                    err = f"Validation failed: {reason}"
+                    log.info(f"Rejected, not saved: {file_name} | {reason}")
+                    mark_failed(policy_id, err)
+                    safe_move(pdf_path, FAILED_DIR, file_name)
+                    failed_files.append(
+                        {"file_name": file_name, "policy_id": policy_id, "reason": reason}
+                    )
+                    failed_count += 1
+                    run_failed_count += 1
+                    record(file_name, "FAILED", 0, started, reason)
                     log.info(
                         f"Progress: {completed_count + failed_count + skipped_count}/{total_count} "
                         f"| completed={completed_count}, failed={failed_count}, skipped={skipped_count}"
@@ -191,6 +331,7 @@ def start_ocr_worker(run_once=False):
                     continue
 
                 # OCR succeeded — save to database
+                step("Saving")
                 try:
                     save_to_database(policy_id, result_holder["data"])
                     safe_move(pdf_path, PROCESSED_DIR, file_name)
@@ -198,9 +339,12 @@ def start_ocr_worker(run_once=False):
                     log.info(f"Successfully completed: {file_name}")
                     completed_count += 1
                     run_completed_count += 1
+                    record(
+                        file_name, "SUCCESS", count_rows(result_holder["data"]), started
+                    )
                 except Exception:
                     err = str(traceback.format_exc())[:500]
-                    log.error(f"Database save failed for {file_name}:\n{err}")
+                    log.info(f"Database save failed for {file_name} (detail in database log)")
                     try:
                         mark_failed(policy_id, err)
                     except Exception:
@@ -211,6 +355,7 @@ def start_ocr_worker(run_once=False):
                     )
                     failed_count += 1
                     run_failed_count += 1
+                    record(file_name, "FAILED", 0, started, _short_error(err))
                     log.info(f"Moved to failed directory: {file_name}")
 
                 log.info(
@@ -220,8 +365,8 @@ def start_ocr_worker(run_once=False):
 
             # Send consolidated failure notification
             if failed_files:
-                log.warning(
-                    f"Sending consolidated failure notification for {len(failed_files)} failed file(s)"
+                log.info(
+                    f"Sending failure notification for {len(failed_files)} failed file(s)"
                 )
                 send_consolidated_failure_notification(failed_files)
 
@@ -230,8 +375,16 @@ def start_ocr_worker(run_once=False):
                 f"failed={failed_count}, skipped={skipped_count}"
             )
 
+            stop_batch()
+            totals_bar(batch_results)
+
             time.sleep(CHECK_INTERVAL)
 
         except Exception:
+            stop_batch()
             log.critical(f"Worker crash prevented:\n{traceback.format_exc()}")
+            if run_once:
+                # Single run must not loop forever on an error
+                notice("✘", "Run stopped after an unexpected error (see logs/ocr_worker.log)", "red")
+                return
             time.sleep(5)

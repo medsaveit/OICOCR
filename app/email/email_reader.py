@@ -7,6 +7,10 @@ from config.config import (
     GRAPH_BASE_URL
 )
 from app.db.database import insertProcessPDF
+from config.logger import get_logger
+from config.ui import notice
+
+log = get_logger("email_reader")
 
 os.makedirs(ATTACHMENT_SAVE_PATH, exist_ok=True)
 os.makedirs(ATTACHMENT_SAVE_PATHAPI, exist_ok=True)
@@ -86,7 +90,7 @@ def process_emails(headers):
                 file_api_path = os.path.join(ATTACHMENT_SAVE_PATHAPI, file_name)
 
                 if os.path.exists(file_path):
-                    print(f"⏭️ File already exists, skipped: {file_name}")
+                    log.info(f"Already on disk, skipped: {file_name}")
                     continue
 
                 pdf_bytes = base64.b64decode(att["contentBytes"])
@@ -98,7 +102,7 @@ def process_emails(headers):
                     f.write(pdf_bytes)
 
                 insertProcessPDF(file_name, "PENDING")
-                print(f"✅ New file inserted: {file_name}")
+                notice("↓", f"New PDF from mailbox: {file_name}", "green")
 
         move_url = (
             f"{GRAPH_BASE_URL}/users/{MAILBOX_EMAIL}"
@@ -106,4 +110,4 @@ def process_emails(headers):
         )
         graph_post(move_url, headers, {"destinationId": dest_id})
 
-        print(f"📁 Mail moved: {msg_id}")
+        log.info(f"Mail moved to Processed: {msg_id}")
