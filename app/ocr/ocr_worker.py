@@ -62,6 +62,23 @@ def safe_move(src, dest_dir, filename):
         log.warning(f"safe_move failed for {filename}:\n{traceback.format_exc()}")
 
 
+def safe_mark_failed(policy_id, file_name, err):
+    """
+    Record a failure in the DB without letting a DB outage crash the worker.
+    If the DB is unreachable even after retries, the row stays PENDING and is
+    picked up again on the next cycle, so it is logged and not re-raised.
+    """
+    try:
+        mark_failed(policy_id, err)
+        return True
+    except Exception:
+        log.error(
+            f"mark_failed gave up for {file_name} (policy_id={policy_id}); "
+            f"row stays PENDING and will be retried:\n{traceback.format_exc()}"
+        )
+        return False
+
+
 def process_single_bill(policy_id, file_name, pdf_path, result_holder):
     usage = {}
     try:
@@ -245,7 +262,7 @@ def start_ocr_worker(run_once=False):
                     err = "File not found in uploads folder"
                     log.info(f"File not found on disk: {file_name}")
                     missing_reported.add(policy_id)
-                    mark_failed(policy_id, err)
+                    safe_mark_failed(policy_id, file_name, err)
                     failed_files.append(
                         {"file_name": file_name, "policy_id": policy_id}
                     )
@@ -278,7 +295,7 @@ def start_ocr_worker(run_once=False):
                 if thread.is_alive():
                     err = f"OCR timed out after {OCR_TIMEOUT_SECONDS} seconds"
                     log.info(f"OCR timeout: {file_name} | policy_id={policy_id}")
-                    mark_failed(policy_id, err)
+                    safe_mark_failed(policy_id, file_name, err)
                     safe_move(pdf_path, FAILED_DIR, file_name)
                     failed_files.append(
                         {"file_name": file_name, "policy_id": policy_id}
@@ -296,7 +313,7 @@ def start_ocr_worker(run_once=False):
                 if result_holder["error"]:
                     err = result_holder["error"]
                     log.info(f"OCR failed for {file_name} (detail logged above)")
-                    mark_failed(policy_id, err)
+                    safe_mark_failed(policy_id, file_name, err)
                     safe_move(pdf_path, FAILED_DIR, file_name)
                     failed_files.append(
                         {"file_name": file_name, "policy_id": policy_id}
@@ -316,7 +333,7 @@ def start_ocr_worker(run_once=False):
                 if not is_valid:
                     err = f"Validation failed: {reason}"
                     log.info(f"Rejected, not saved: {file_name} | {reason}")
-                    mark_failed(policy_id, err)
+                    safe_mark_failed(policy_id, file_name, err)
                     safe_move(pdf_path, FAILED_DIR, file_name)
                     failed_files.append(
                         {"file_name": file_name, "policy_id": policy_id, "reason": reason}

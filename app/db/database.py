@@ -1,4 +1,5 @@
 import json
+import time
 import pyodbc
 import re
 from config.config import DB_CONN_STR
@@ -94,14 +95,35 @@ def clean_indian_amount(val):
         return 0
 
 
+MARK_FAILED_ATTEMPTS = 3
+MARK_FAILED_BACKOFF_SECONDS = 2
+
+
 def mark_failed(policy_id, error_msg=None):
-    with pyodbc.connect(DB_CONN_STR_WITH_TIMEOUT) as conn:
-        conn.timeout = 30
-        cursor = conn.cursor()
-        cursor.execute(
-            "EXEC sp_mark_policy_failed ?, ?", (policy_id, safe_str(error_msg, 500))
-        )
-        conn.commit()
+    """Mark a policy FAILED. Retries on connection errors with a fresh connection each time.
+
+    Raises the last pyodbc error if every attempt fails; callers decide how to handle that.
+    """
+    last_error = None
+    for attempt in range(1, MARK_FAILED_ATTEMPTS + 1):
+        try:
+            with pyodbc.connect(DB_CONN_STR_WITH_TIMEOUT) as conn:
+                conn.timeout = 30
+                cursor = conn.cursor()
+                cursor.execute(
+                    "EXEC sp_mark_policy_failed ?, ?", (policy_id, safe_str(error_msg, 500))
+                )
+                conn.commit()
+            return
+        except pyodbc.Error as e:
+            last_error = e
+            log.warning(
+                f"mark_failed attempt {attempt}/{MARK_FAILED_ATTEMPTS} failed "
+                f"for policy_id={policy_id}: {e}"
+            )
+            if attempt < MARK_FAILED_ATTEMPTS:
+                time.sleep(MARK_FAILED_BACKOFF_SECONDS * attempt)
+    raise last_error
 
 
 def is_file_already_processed(file_name):
