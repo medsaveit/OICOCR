@@ -11,3 +11,4 @@ tenacity
 tqdm
 httpx
 rich
+pymupdf

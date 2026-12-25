@@ -38,7 +38,8 @@ from app.db.database import (
 )
 
 from app.ocr.gemini_client import extract_medical_bill
-from app.ocr.validation import validate_policy_data
+from app.ocr.validation import validate_policy_data, normalize_pa_capital
+from app.ocr.pdf_period import extract_policy_period
 from app.ocr.cost import cost_inr, append_cost_log
 from app.email.email_sender import send_consolidated_failure_notification
 
@@ -326,6 +327,23 @@ def start_ocr_worker(run_once=False):
                         f"| completed={completed_count}, failed={failed_count}, skipped={skipped_count}"
                     )
                     continue
+
+                # Policy period — use the dates printed in the PDF as they are
+                period = extract_policy_period(pdf_path)
+                if period and isinstance(result_holder["data"], dict):
+                    policy_from, policy_to = period
+                    if (result_holder["data"].get("policy_from"), result_holder["data"].get("policy_to")) != period:
+                        log.info(
+                            f"Period from PDF used for {file_name}: {policy_from} to {policy_to} "
+                            f"(model returned {result_holder['data'].get('policy_from')} to "
+                            f"{result_holder['data'].get('policy_to')})"
+                        )
+                    result_holder["data"]["policy_from"] = policy_from
+                    result_holder["data"]["policy_to"] = policy_to
+
+                # PA Capital rule — member amounts come from the header Sum Insured
+                if normalize_pa_capital(result_holder["data"]):
+                    log.info(f"PA Capital present, using header sum_insured: {file_name}")
 
                 # Validation gate — reject non-policy or incomplete OCR results
                 step("Validating")

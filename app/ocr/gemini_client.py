@@ -35,6 +35,7 @@ OCR_OUTPUT_SCHEMA = {
     "plan_type": "",
     "silver_plan": "",
     "sum_insured": 0,
+    "pa_capital_present": False,
     "agent_broker_details": {
         "dev_off_code": "",
         "dev_off_name": "",
@@ -117,6 +118,10 @@ RULES:
     "From: DD/MM/YYYY To: DD/MM/YYYY" near the top of the schedule).
     NEVER use dates from the "Policy History" table, "Previous Policy",
     "Inception Date", or any renewal/history section for these fields.
+    The period may be written as "FROM 00:00 ON DD/MM/YYYY TO MIDNIGHT OF DD/MM/YYYY".
+    policy_from is the first date; policy_to is the date after "TO MIDNIGHT OF".
+    Read the YEAR of policy_to carefully: it is usually the following calendar year
+    (e.g. FROM 27/12/2026 TO MIDNIGHT OF 26/12/2027 means policy_to = 2027-12-26).
     If the current policy period dates are not clearly visible, use "".
 4. agent_broker_details is an object; policy_members, nominee_details,
    optional_covers, policy_history_data are arrays.
@@ -187,6 +192,12 @@ RULES:
     cum_bonus is the corresponding bonus amount in rupees, if shown separately.
     If either value is not present anywhere in the document, use 0.
    
+
+13. pa_capital_present: The members table may have a column titled "PA Capital
+    Sum Insured (INR)". Set pa_capital_present = true ONLY if that column has at
+    least one non-zero, non-blank amount for any member. Otherwise set it to false.
+    Never copy PA Capital amounts into any member's sum_insured. Always take
+    sum_insured from the header-level "Sum Insured" shown at the top (rule 5a).
 
 JSON OUTPUT SCHEMA:
 {json.dumps(OCR_OUTPUT_SCHEMA, indent=2)}

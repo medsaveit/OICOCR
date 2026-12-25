@@ -16,6 +16,32 @@ def _to_number(val):
         return 0.0
 
 
+def _is_true(val):
+    return str(val).strip().lower() in ("1", "true", "yes", "y")
+
+
+def normalize_pa_capital(data):
+    """
+    PA Capital (personal accident) cover: its per-member amounts must not be saved.
+    When the flag is set, every member's sum_insured is replaced by the header-level
+    'Sum Insured' from the top of the policy. Returns True when the rule was applied.
+
+    Only runs on a dict with the flag set; leaves every other document untouched.
+    """
+    if not isinstance(data, dict) or not _is_true(data.get("pa_capital_present")):
+        return False
+
+    header_sum = _to_number(data.get("sum_insured"))
+    if header_sum <= 0:
+        # Leave the data as-is; validate_policy_data will reject it for missing sum_insured
+        return True
+
+    for member in data.get("policy_members") or []:
+        if isinstance(member, dict):
+            member["sum_insured"] = int(header_sum)
+    return True
+
+
 def validate_policy_data(data):
     """
     Decide whether an OCR result is a real policy schedule that can be saved.

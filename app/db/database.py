@@ -9,6 +9,25 @@ log = get_logger("database")
 
 DB_CONN_STR_WITH_TIMEOUT = DB_CONN_STR
 
+CONNECT_ATTEMPTS = 3
+CONNECT_BACKOFF_SECONDS = 2
+
+
+def _connect():
+    """Open a SQL Server connection, retrying transient network failures (08S01 etc.)."""
+    last_error = None
+    for attempt in range(1, CONNECT_ATTEMPTS + 1):
+        try:
+            return pyodbc.connect(DB_CONN_STR_WITH_TIMEOUT)
+        except pyodbc.Error as e:
+            last_error = e
+            log.warning(
+                f"DB connect attempt {attempt}/{CONNECT_ATTEMPTS} failed: {e}"
+            )
+            if attempt < CONNECT_ATTEMPTS:
+                time.sleep(CONNECT_BACKOFF_SECONDS * attempt)
+    raise last_error
+
 
 def safe_str(val, max_len=500):
     """Convert value to string and truncate to max length"""
@@ -16,7 +35,7 @@ def safe_str(val, max_len=500):
 
 
 def get_pending_bills():
-    with pyodbc.connect(DB_CONN_STR_WITH_TIMEOUT) as conn:
+    with _connect() as conn:
         conn.timeout = 30
         cursor = conn.cursor()
         cursor.execute("EXEC sp_get_pending_bills")
@@ -29,7 +48,7 @@ def get_policy_statuses(policy_ids):
         return {}
 
     placeholders = ",".join("?" for _ in policy_ids)
-    with pyodbc.connect(DB_CONN_STR_WITH_TIMEOUT) as conn:
+    with _connect() as conn:
         conn.timeout = 30
         cursor = conn.cursor()
         cursor.execute(
@@ -41,7 +60,7 @@ def get_policy_statuses(policy_ids):
 
 
 def insertProcessPDF(file_name, status):
-    with pyodbc.connect(DB_CONN_STR_WITH_TIMEOUT) as conn:
+    with _connect() as conn:
         conn.timeout = 30
         cursor = conn.cursor()
         cursor.execute(
@@ -55,7 +74,7 @@ def insertProcessPDF(file_name, status):
 
 
 def mark_processing(policy_id):
-    with pyodbc.connect(DB_CONN_STR_WITH_TIMEOUT) as conn:
+    with _connect() as conn:
         conn.timeout = 30
         cursor = conn.cursor()
         cursor.execute(
@@ -70,7 +89,7 @@ def mark_processing(policy_id):
 
 
 def mark_completed(policy_id):
-    with pyodbc.connect(DB_CONN_STR_WITH_TIMEOUT) as conn:
+    with _connect() as conn:
         conn.timeout = 30
         cursor = conn.cursor()
         cursor.execute(
@@ -128,7 +147,7 @@ def mark_failed(policy_id, error_msg=None):
 
 def is_file_already_processed(file_name):
     """Check if file already exists in DB with non-failed status"""
-    with pyodbc.connect(DB_CONN_STR_WITH_TIMEOUT) as conn:
+    with _connect() as conn:
         conn.timeout = 30
         cursor = conn.cursor()
         cursor.execute(
@@ -149,7 +168,7 @@ def save_to_database(policy_id, data):
     json_string = json.dumps(data, ensure_ascii=False)
     policy_no = safe_str(data.get("policy_no"), 50)
 
-    with pyodbc.connect(DB_CONN_STR_WITH_TIMEOUT) as conn:
+    with _connect() as conn:
         conn.timeout = 30
         cursor = conn.cursor()
         try:

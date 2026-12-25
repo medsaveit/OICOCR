@@ -101,7 +101,17 @@ def count_rows(data):
 
 def startup_panel(mode, model, timeout, rate_limit):
     """Startup card shown once when the OCR worker starts."""
-    header = Text("◆ OICOCR · OCR PIPELINE", style="bold bright_cyan")
+    # Header: brand on the left, live status badge pinned to the right corner
+    brand = Text("◆ OICOCR · OCR PIPELINE", style="bold bright_cyan")
+    badge = Text.assemble(
+        ("● ONLINE", "bold bright_green"),
+        ("  ·  ", "dim"),
+        (str(model), "bold #a78bfa"),
+    )
+    header = Table.grid(expand=True)
+    header.add_column(justify="left", ratio=1)
+    header.add_column(justify="right", no_wrap=True)
+    header.add_row(brand, badge)
 
     # Settings as a one-row table: styled headers, value row below
     tiles = [
